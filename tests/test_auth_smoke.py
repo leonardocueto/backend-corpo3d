@@ -80,7 +80,7 @@ def test_legales_pendientes_bloquean_los_endpoints_privados(client, make_user, l
 
     res = client.get("/exports/attempts")
     assert res.status_code == 403
-    assert res.json()["detail"] == "legal_acceptance_required"
+    assert res.json()["code"] == "legal_acceptance_required"
 
     res = client.post("/auth/accept-legal", json={"accept_terms": False, "accept_privacy": True})
     assert res.status_code == 200

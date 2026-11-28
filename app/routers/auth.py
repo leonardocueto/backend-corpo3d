@@ -5,7 +5,6 @@ from fastapi import (
     APIRouter,
     BackgroundTasks,
     Depends,
-    HTTPException,
     Request,
     Response,
     status,
@@ -22,6 +21,7 @@ from app.email import (
     send_signup_verification_email,
     send_welcome_email,
 )
+from app.errors import ApiError
 from app.google_oauth import GoogleAuthError, verify_google_id_token
 from app.models import (
     PasswordResetToken,
@@ -136,9 +136,9 @@ def login(
     # Verificar siempre el password (aunque el user no exista) para no filtrar
     # por timing si un email está registrado.
     if user is None or not verify_password(payload.password, user.password_hash):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Credenciales invalidas")
+        raise ApiError("invalid_credentials")
     if not user.is_active:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Usuario inactivo")
+        raise ApiError("account_inactive")
 
     if not _otp_required(user):
         _start_session(db, user, response)
@@ -147,9 +147,7 @@ def login(
     try:
         _issue_login_otp(user, background)
     except RedisUnavailableError:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, detail="Servicio temporalmente no disponible"
-        ) from None
+        raise ApiError("service_unavailable") from None
     return LoginResponse(otp_required=True)
 
 
@@ -167,7 +165,7 @@ def verify_otp(
 ):
     """Paso 2 del login: consume el OTP (Redis) y, si es valido, inicia la sesion
     (cookie en Postgres). Respuesta 400 GENERICA (anti-enumeracion)."""
-    invalid = HTTPException(status.HTTP_400_BAD_REQUEST, detail="Codigo invalido o expirado")
+    invalid = ApiError("otp_invalid")
 
     user = db.scalar(select(User).where(User.email == payload.email))
     if user is None or not user.is_active:
@@ -176,9 +174,7 @@ def verify_otp(
     try:
         ok = redis_verify_otp(user.id, hash_token(payload.code))
     except RedisUnavailableError:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, detail="Servicio temporalmente no disponible"
-        ) from None
+        raise ApiError("service_unavailable") from None
     if not ok:
         raise invalid
 
@@ -217,9 +213,7 @@ def resend_otp(
             return
         _issue_login_otp(user, background)
     except RedisUnavailableError:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, detail="Servicio temporalmente no disponible"
-        ) from None
+        raise ApiError("service_unavailable") from None
 
 
 @router.post(
@@ -244,11 +238,11 @@ def google_login(
         info = verify_google_id_token(payload.credential)
     except GoogleAuthError:
         # Token invalido/expirado/aud incorrecta, o Google sin configurar.
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Credencial de Google invalida") from None
+        raise ApiError("google_invalid") from None
 
     # email_verified obligatorio: solo asi es seguro crear/linkear por email.
     if not info.get("email_verified"):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Email de Google no verificado")
+        raise ApiError("google_unverified")
 
     sub = info["sub"]
     email = info["email"]
@@ -277,7 +271,7 @@ def google_login(
             db.add(user)
 
     if not user.is_active:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Usuario inactivo")
+        raise ApiError("account_inactive")
 
     db.flush()  # asigna user.id si recien se creo (para la FK de Session)
 
@@ -334,7 +328,7 @@ def logout(request: Request, response: Response, db: DbSession = Depends(get_db)
 @limiter.limit("10/minute")
 def register(request: Request, payload: RegisterIn, db: DbSession = Depends(get_db)):
     if db.scalar(select(User).where(User.email == payload.email)):
-        raise HTTPException(status.HTTP_409_CONFLICT, detail="Email ya registrado")
+        raise ApiError("email_taken")
     user = User(
         email=payload.email,
         full_name=payload.full_name,
@@ -369,7 +363,7 @@ def signup(
     - Si hay un pendiente sin confirmar -> se invalida y se emite uno nuevo (un solo
       link vivo a la vez), asi se puede reintentar si el primer mail no llego."""
     if db.scalar(select(User).where(User.email == payload.email)):
-        raise HTTPException(status.HTTP_409_CONFLICT, detail="Email ya registrado")
+        raise ApiError("email_taken")
 
     # Invalida los pendientes previos sin usar de este email (un link vivo a la vez).
     db.execute(
@@ -420,7 +414,7 @@ def verify_signup(
     """Confirma el alta (2do paso del double opt-in): consume el token del email y
     crea el usuario real. Token single-use + corto. NO inicia sesion: el usuario
     tiene que ingresar despues (igual que /reset-password)."""
-    invalid = HTTPException(status.HTTP_400_BAD_REQUEST, detail="Token invalido o expirado")
+    invalid = ApiError("token_invalid")
 
     pending = db.scalar(
         select(PendingRegistration).where(
@@ -512,7 +506,7 @@ def change_password(
     verifica la clave actual. A diferencia de /reset-password, NO revoca sesiones:
     la sesion actual (y las demas) siguen vivas."""
     if not verify_password(payload.current_password, user.password_hash):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Contrasena actual incorrecta")
+        raise ApiError("wrong_current_password")
     user.password_hash = hash_password(payload.new_password)
     # La clave ya es del usuario, no la temporal que le puso un admin: se libera el
     # bloqueo del front. Este es el camino normal para salir de must_change_password.
@@ -640,11 +634,11 @@ def reset_password(request: Request, payload: ResetPasswordIn, db: DbSession = D
         or reset.used_at is not None
         or reset.expires_at <= datetime.now(UTC)
     ):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Token invalido o expirado")
+        raise ApiError("token_invalid")
 
     user = db.get(User, reset.user_id)
     if user is None or not user.is_active:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Token invalido o expirado")
+        raise ApiError("token_invalid")
 
     user.password_hash = hash_password(payload.password)
     # Igual que en change-password: la clave la eligio el usuario, asi que deja de

@@ -395,8 +395,8 @@ generó el editor (`files[]`, cada uno con su path relativo como `filename`, ej.
   ilimitadas y estructuras premium. Ahora **la response ES el artefacto**: sin pasar la
   validación no hay archivo, y un override de responses no puede fabricar el ZIP.
 - **Orden de validación** (importa): (1) `structure_id ∈ PREMIUM_STRUCTURE_IDS` y usuario no
-  ilimitado → **403 `detail="premium_structure"`** (detail distinguible para que el front abra
-  el modal de upsell y no el de "sin intentos"); (2) sanitización del payload (**antes** de
+  ilimitado → **403 `code="premium_structure"`** (code distinguible para que el front abra
+  el modal de upsell y no el de "sin intentos", `no_attempts`); (2) sanitización del payload (**antes** de
   debitar, así un 4xx no consume intento): sin traversal ni paths absolutos, extensiones en
   `ALLOWED_EXPORT_EXTENSIONS`, tope `MAX_EXPORT_FILES`/`MAX_EXPORT_BYTES`; (3) **filtro del
   PDF** para cuentas free (la ficha técnica es feature paga); (3b) **watermark del PNG** para
@@ -769,9 +769,54 @@ puede disparar a mano con "Run workflow".
     guard está en no-op — y como el enforcement está apagado, los dos casos responden
     exactamente igual: **no hay ningún síntoma visible que los distinga**.
   - **Pendiente: pasar `TURNSTILE_ENFORCE=true`.** Mientras siga en `false` esto **no protege
-    nada**, solo loguea. Antes de prenderlo en producción hay un **bloqueante en el front**:
-    mapear el 403 `captcha_failed`, que hoy no tiene UI. Detalle y orden en el `CLAUDE.md` de
-    la raíz → "TODO / pendiente".
+    nada**, solo loguea. El 403 `captcha_failed` ya trae su mensaje para el usuario (ver
+    "Contrato de errores"), así que el front lo muestra sin tratamiento especial. Detalle y
+    orden en el `CLAUDE.md` de la raíz → "TODO / pendiente".
+
+## Contrato de errores (2026-11-28)
+
+**Todo error de la API responde `{"detail": "<mensaje para el usuario>", "code": "<código>"}`**,
+sin excepción: los que lanza la app, los 422 de Pydantic, los 404/405 de Starlette, el 429 de
+slowapi, el 403 del guard de origen y cualquier 500. El front **no escribe mensajes de error**:
+muestra `detail` tal cual y decide comportamiento por `code`. Antes cada error salía con el
+formato que le tocara (un 422 era una lista de objetos en inglés que el front imprimía como
+JSON, el 429 venía como `{"error": "Rate limit exceeded..."}`, los textos iban sin tildes).
+
+| Pieza | Dónde | Rol |
+| --- | --- | --- |
+| Catálogo | `app/errors.py` → `ERRORS` | `code → (status, mensaje)`. **Único lugar donde se escriben los textos** |
+| Excepción | `ApiError("code", status_code=?, **params)` | La única que lanza la app. Los `{param}` del mensaje salen de los kwargs |
+| Handlers | `register_error_handlers(app)` | `HTTPException` (incluye `ApiError` y los 404/405), `RequestValidationError`, `RateLimitExceeded` |
+| 500 | `CatchAllMiddleware` | Excepción no manejada → `internal_error` + `logger.exception` |
+| Candado | `pyproject.toml` → ruff `TID251` | Prohíbe importar `HTTPException` fuera de `app/errors.py` |
+
+- **`detail` es el mensaje y `code` el identificador, en ese orden a propósito.** Se conservó
+  el nombre `detail` (el nativo de FastAPI) porque el front viejo ya lo leía: apenas se
+  despliega el backend, ese front recibe un texto legible aunque no conozca `code`. Lo que sí
+  cambia para él es que los códigos que antes viajaban en `detail` (`premium_structure`,
+  `premium_holes`, `legal_acceptance_required`, `captcha_failed`) ahora viajan en `code`, así
+  que **el front se promueve ANTES que el backend** (el front nuevo tolera los dos formatos).
+- **Mensajes en español con tildes, ñ y voseo**, el mismo registro que la UI ("Tenés",
+  "Intentá"). La regla de "sin tildes" es solo para el chat.
+- **Un error nuevo se agrega al catálogo**, no se escribe en el `raise`. El código es estable
+  (el front puede ramificar por él y viaja a GA4 como `reason`), así que **no se renombra**; el
+  mensaje sí se puede cambiar libremente.
+- **422**: `validation_message()` arma el texto con el **primer** error: etiqueta del campo
+  (`_FIELD_LABELS`) + tipo (`missing`, `string_too_short`, email inválido, etc.). Los
+  `ValueError` de los `field_validator` propios (la aceptación de los legales) llegan **tal
+  cual**, así que esos textos se escriben pensando en el usuario. Lo que no se puede describir
+  con certeza cae a "Revisá los datos ingresados." — nunca al texto en inglés de Pydantic. Un
+  campo nuevo que el usuario tipea se suma a `_FIELD_LABELS`.
+- **El 500 es middleware y NO `add_exception_handler(Exception, ...)`.** Ese handler corre en
+  `ServerErrorMiddleware`, que Starlette pone **por fuera** de todos los middlewares propios: el
+  500 saldría sin headers CORS, el navegador lo bloquearía y el front vería un error de red en
+  vez del mensaje. Por eso `main.py` registra `CatchAll → OriginGuard → CORS` (de adentro hacia
+  afuera). Hay un test que lo exige (`test_errors.py`, header `access-control-allow-origin` en
+  el 500).
+- **Un `HTTPException` suelto que se escape** (o los 404/405 de rutas inexistentes) sale con un
+  mensaje genérico por status, **nunca** con el texto del framework.
+- **El 429 conserva los headers** de slowapi (`Retry-After`, `X-RateLimit-*`): el handler llama
+  al mismo `_inject_headers` que el de slowapi.
 
 ## Despliegue / SameSite
 

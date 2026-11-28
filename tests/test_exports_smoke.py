@@ -60,14 +60,14 @@ def test_free_descuenta_intentos_hasta_agotarlos(client, make_user, login, uploa
 
     res = _download(client)
     assert res.status_code == 403
-    assert "intentos" in res.json()["detail"]
+    assert res.json()["code"] == "no_attempts"
     assert len(uploaded_logs) == 3
 
 
 def test_free_no_descarga_estructura_premium_ni_agujeros(client, make_user, login):
     login(make_user())
-    assert _download(client, structure_id="neon-3d").json()["detail"] == "premium_structure"
-    assert _download(client, hole_count=2).json()["detail"] == "premium_holes"
+    assert _download(client, structure_id="neon-3d").json()["code"] == "premium_structure"
+    assert _download(client, hole_count=2).json()["code"] == "premium_holes"
     # Los rechazos no consumen intentos.
     assert client.get("/exports/attempts").json()["remaining"] == 3
 

@@ -1,8 +1,9 @@
 import hmac
 import logging
 
-from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+from app.errors import error_response
 
 logger = logging.getLogger("app.origin_guard")
 
@@ -50,7 +51,7 @@ class OriginGuardMiddleware:
         # compare_digest en bytes: comparacion en tiempo constante (no filtra el
         # secreto por timing). Con provided vacio da False -> 403.
         if not hmac.compare_digest(provided, self._expected):
-            response = JSONResponse({"detail": "Forbidden"}, status_code=403)
+            response = error_response("forbidden_origin")
             await response(scope, receive, send)
             return
 
