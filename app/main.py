@@ -2,23 +2,33 @@ import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi import _rate_limit_exceeded_handler
-from slowapi.errors import RateLimitExceeded
 
 from app.config import settings
+from app.errors import CatchAllMiddleware, register_error_handlers
 from app.origin_guard import OriginGuardMiddleware
-from app.timing import RequestStartMiddleware
 from app.ratelimit import limiter
 from app.routers import auth, designs, exports, payments, tiers, users
+from app.timing import RequestStartMiddleware
 
 logger = logging.getLogger("app.main")
 
 app = FastAPI(title="Dashboard API")
 
-# Rate limiting (slowapi): registra el limiter y el handler de 429. Los limites
-# por endpoint se declaran con @limiter.limit(...) en los routers.
+# Rate limiting (slowapi): los limites por endpoint se declaran con
+# @limiter.limit(...) en los routers. El handler del 429 vive con el resto en
+# app/errors.py.
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+# Contrato de errores: todo error sale como {"detail": <mensaje>, "code": <codigo>}
+# (ver app/errors.py), incluidos los 422 de Pydantic, los 404/405 de Starlette y
+# el 429 de slowapi.
+register_error_handlers(app)
+
+# OJO al orden de los middlewares: add_middleware ANTEPONE, o sea el ULTIMO
+# agregado queda outermost. Queda CatchAll -> OriginGuard -> CORS (de adentro hacia
+# afuera), asi CORS envuelve tanto al 500 del catch-all como al 403 del guard y los
+# dos salen con headers CORS (sin ellos el navegador los reporta como error de red).
+app.add_middleware(CatchAllMiddleware)
 
 # Marca de inicio del request para `Server-Timing` (ver `app/timing.py`). Va PRIMERO,
 # o sea innermost: no responde nada, asi que no cambia el orden de guard y CORS, y
@@ -27,9 +37,7 @@ app.add_middleware(RequestStartMiddleware)
 
 # Guard de origen: solo se activa si ORIGIN_SECRET esta seteada (FAIL-OPEN
 # deliberado para dev/local y para el rollout: se deploya inactivo y se prende
-# cargando la var en Render). OJO al orden: add_middleware ANTEPONE, o sea el
-# ULTIMO agregado queda outermost. Registramos el guard ANTES que CORS para que
-# CORS quede outermost y envuelva al guard -> un 403 sale con headers CORS.
+# cargando la var en Render).
 if settings.origin_secret:
     app.add_middleware(OriginGuardMiddleware, secret=settings.origin_secret)
 else:

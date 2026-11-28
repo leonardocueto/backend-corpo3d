@@ -1,13 +1,14 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DbSession
 
 from app import storage
 from app.database import get_db
 from app.deps import get_paid_user
+from app.errors import ApiError
 from app.models import User, UserDesign
 from app.ratelimit import limiter
 from app.schemas import (
@@ -47,10 +48,7 @@ def _clean_name(raw: str) -> str:
     error inline del campo "Nombre del proyecto"."""
     name = raw.strip()
     if not name:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="El nombre del proyecto es requerido",
-        )
+        raise ApiError("design_name_required")
     return name
 
 
@@ -63,7 +61,7 @@ def _count(db: DbSession, user_id: uuid.UUID) -> int:
 def _get_owned(db: DbSession, user: User, design_id: uuid.UUID) -> UserDesign:
     row = db.get(UserDesign, design_id)
     if row is None or row.user_id != user.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Diseno no encontrado")
+        raise ApiError("design_not_found")
     return row
 
 
@@ -114,12 +112,9 @@ def create_design(
 ) -> DesignDetailOut:
     name = _clean_name(payload.name)
     if _count(db, user.id) >= MAX_DESIGNS:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            detail=f"Limite de {MAX_DESIGNS} disenos alcanzado",
-        )
+        raise ApiError("design_limit", max=MAX_DESIGNS)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     design_id = uuid.uuid4()
     json_key, thumb_key = storage.design_keys(user.id, design_id, name, now)
     storage.put_design(json_key, thumb_key, payload.data, payload.thumbnail)

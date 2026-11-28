@@ -6,16 +6,17 @@ Todos los endpoints requieren admin (dependency a nivel router). La salida usa
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session as DbSession
 
+from app import storage
 from app.database import get_db
 from app.deps import require_admin
-from app import storage
+from app.errors import ApiError
 from app.models import ExportWindow, Subscription, User, UserDesign, UserTier
 from app.routers.exports import remaining_for
 from app.routers.tiers import (
@@ -62,7 +63,7 @@ def list_users(
     Los admins se filtran por su tier real (el "Admin" de la columna Tier es solo
     una etiqueta de presentacion del front).
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     filters = []
     if status_filter is not None:
         filters.append(User.is_active.is_(status_filter == "active"))
@@ -189,7 +190,7 @@ def list_users(
 def create_user(payload: UserCreate, db: DbSession = Depends(get_db)):
     """Alta de usuario."""
     if db.scalar(select(User).where(User.email == payload.email)):
-        raise HTTPException(status.HTTP_409_CONFLICT, detail="Email ya registrado")
+        raise ApiError("email_taken")
     user = User(
         email=payload.email,
         full_name=payload.full_name,
@@ -204,7 +205,7 @@ def create_user(payload: UserCreate, db: DbSession = Depends(get_db)):
     # admin es ilimitado por rol). Los intentos no se cargan a mano: free=3 por
     # defecto, pagos = ilimitado por el tier.
     if not user.is_admin and payload.tier in PAID_TIERS:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         db.add(
             UserTier(
                 user_id=user.id,
@@ -229,20 +230,18 @@ def update_user(
     """Modifica email, nombre, acceso admin y/o estado de la cuenta (parcial)."""
     user = db.get(User, user_id)
     if user is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado")
+        raise ApiError("user_not_found")
 
     data = payload.model_dump(exclude_unset=True)
 
     # No permitir auto-quitarse el admin (evita quedarse sin ningun admin).
     if user_id == current.id and data.get("is_admin") is False:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="No podes quitarte tu propio admin")
+        raise ApiError("self_admin_removal")
 
     # Tampoco auto-desactivarse: seria un logout permanente del que no se puede
     # volver sin otro admin (o sin tocar la DB a mano).
     if user_id == current.id and data.get("is_active") is False:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, detail="No podes desactivar tu propio usuario"
-        )
+        raise ApiError("self_deactivate")
 
     # Reactivar tiene que LIMPIAR la fecha de baja: si no, queda una cuenta activa
     # con constancia de baja, y el futuro job de supresion la barreria igual.
@@ -251,9 +250,12 @@ def update_user(
 
     # Email unico (si cambia, chequear que no lo tenga otro usuario).
     new_email = data.get("email")
-    if new_email and new_email != user.email:
-        if db.scalar(select(User).where(User.email == new_email, User.id != user_id)):
-            raise HTTPException(status.HTTP_409_CONFLICT, detail="Email ya registrado")
+    if (
+        new_email
+        and new_email != user.email
+        and db.scalar(select(User).where(User.email == new_email, User.id != user_id))
+    ):
+        raise ApiError("email_taken")
 
     for field, value in data.items():
         setattr(user, field, value)
@@ -273,7 +275,7 @@ def change_password(
     elegir una propia en el primer ingreso."""
     user = db.get(User, user_id)
     if user is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado")
+        raise ApiError("user_not_found")
     user.password_hash = hash_password(payload.password)
     user.must_change_password = payload.must_change_password
     db.commit()
@@ -287,10 +289,10 @@ def delete_user(
 ):
     """Elimina un usuario. Sesiones/designs caen por CASCADE; pagos y export logs conservan user_id=NULL."""
     if user_id == current.id:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="No podes eliminar tu propio usuario")
+        raise ApiError("self_delete")
     user = db.get(User, user_id)
     if user is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado")
+        raise ApiError("user_not_found")
     # El CASCADE borra las filas de `user_designs` pero NO los objetos en R2: hay que
     # juntarlos ANTES del delete y borrarlos a mano, igual que hace la baja
     # self-service. Sin esto el bucket se queda con los diseños de alguien que ya no

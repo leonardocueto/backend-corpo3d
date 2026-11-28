@@ -6,7 +6,7 @@ memoria. El resto corre de verdad: intentos, estructura premium, agujeros, PDF.
 
 import io
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -37,8 +37,8 @@ def _paid(db_session, user):
         UserTier(
             user_id=user.id,
             tier="mensual",
-            paid_at=datetime.now(timezone.utc),
-            expires_at=datetime.now(timezone.utc) + timedelta(days=30),
+            paid_at=datetime.now(UTC),
+            expires_at=datetime.now(UTC) + timedelta(days=30),
         )
     )
     db_session.commit()
@@ -60,14 +60,14 @@ def test_free_descuenta_intentos_hasta_agotarlos(client, make_user, login, uploa
 
     res = _download(client)
     assert res.status_code == 403
-    assert "intentos" in res.json()["detail"]
+    assert res.json()["code"] == "no_attempts"
     assert len(uploaded_logs) == 3
 
 
 def test_free_no_descarga_estructura_premium_ni_agujeros(client, make_user, login):
     login(make_user())
-    assert _download(client, structure_id="neon-3d").json()["detail"] == "premium_structure"
-    assert _download(client, hole_count=2).json()["detail"] == "premium_holes"
+    assert _download(client, structure_id="neon-3d").json()["code"] == "premium_structure"
+    assert _download(client, hole_count=2).json()["code"] == "premium_holes"
     # Los rechazos no consumen intentos.
     assert client.get("/exports/attempts").json()["remaining"] == 3
 
@@ -131,7 +131,7 @@ def test_free_la_ventana_dura_siete_dias(client, db_session, make_user, login):
     attempts = client.get("/exports/attempts").json()
     reset_at = datetime.fromisoformat(attempts["reset_at"])
     assert attempts["limit"] == 3
-    assert abs(reset_at - (datetime.now(timezone.utc) + timedelta(days=7))) < timedelta(minutes=1)
+    assert abs(reset_at - (datetime.now(UTC) + timedelta(days=7))) < timedelta(minutes=1)
 
     # A los 6 dias sigue bloqueado: ya no es una ventana de 24h.
     _shift_window(db_session, user, days=6)

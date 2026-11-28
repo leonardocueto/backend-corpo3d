@@ -1,14 +1,15 @@
 import logging
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession, joinedload
 
 from app import turnstile
 from app.config import settings
 from app.database import get_db
+from app.errors import ApiError
 from app.models import Session, User
 from app.ratelimit import client_ip
 from app.security import hash_session_token
@@ -36,7 +37,7 @@ def require_captcha(action: str) -> Callable[[Request], None]:
       que falta `NUXT_PUBLIC_TURNSTILE_SITE_KEY` en el build de ese entorno (se
       hornea en build: si falta, el front no manda token y no hay error visible).
 
-    El detail del 403 es un codigo estable (`captcha_failed`) para que el front lo
+    El `code` del 403 es estable (`captcha_failed`) para que el front lo
     distinga de otros 403, igual que `legal_acceptance_required`."""
 
     def _dep(request: Request) -> None:
@@ -68,7 +69,7 @@ def require_captcha(action: str) -> Callable[[Request], None]:
                 "turnstile action=%s RECHAZADO errors=%s ip=%s",
                 action, result.error_codes, ip,
             )
-            raise HTTPException(status.HTTP_403_FORBIDDEN, detail="captcha_failed")
+            raise ApiError("captcha_failed")
 
     return _dep
 
@@ -78,7 +79,7 @@ def get_current_user(request: Request, db: DbSession = Depends(get_db)) -> User:
     cualquier endpoint protegido del dashboard."""
     token = request.cookies.get(settings.cookie_name)
     if not token:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="No autenticado")
+        raise ApiError("not_authenticated")
 
     session = db.scalar(
         select(Session)
@@ -86,14 +87,15 @@ def get_current_user(request: Request, db: DbSession = Depends(get_db)) -> User:
         .where(Session.token_hash == hash_session_token(token))
     )
     if session is None or session.revoked_at is not None:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Sesion invalida")
+        raise ApiError("session_invalid")
 
-    if session.expires_at <= datetime.now(timezone.utc):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Sesion expirada")
+    if session.expires_at <= datetime.now(UTC):
+        raise ApiError("session_expired")
 
     user = session.user
     if user is None or not user.is_active:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Usuario inactivo")
+        # 401 y no 403: invalida la sesion (el front la trata como sesion caida).
+        raise ApiError("account_inactive", status_code=401)
 
     return user
 
@@ -114,10 +116,10 @@ def require_legal_acceptance(user: User = Depends(get_current_user)) -> User:
     `/auth/accept-legal` (seria un deadlock: no podria aceptar) y
     `/auth/change-password` (una clave temporal de admin se cambia primero).
 
-    El detail es un codigo estable (`legal_acceptance_required`) para que el front
+    El `code` es estable (`legal_acceptance_required`) para que el front
     lo distinga de otros 403 —cuenta paga, admin— igual que `premium_structure`."""
     if not (user.terms_accepted and user.privacy_accepted):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="legal_acceptance_required")
+        raise ApiError("legal_acceptance_required")
     return user
 
 
@@ -128,7 +130,7 @@ def require_legal_acceptance(user: User = Depends(get_current_user)) -> User:
 # tienen que haber aceptado.
 def require_admin(user: User = Depends(require_legal_acceptance)) -> User:
     if not user.is_admin:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Requiere admin")
+        raise ApiError("admin_required")
     return user
 
 
@@ -139,6 +141,6 @@ def get_paid_user(
     pagas (ej. disenos guardados). Reusa la fuente unica de verdad de tiers."""
     from app.routers.tiers import user_is_unlimited
 
-    if not user_is_unlimited(db, user, datetime.now(timezone.utc)):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Requiere cuenta paga")
+    if not user_is_unlimited(db, user, datetime.now(UTC)):
+        raise ApiError("paid_required")
     return user

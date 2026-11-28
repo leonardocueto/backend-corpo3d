@@ -2,7 +2,7 @@ import hashlib
 import hmac
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Literal
 
 import mercadopago
@@ -10,7 +10,6 @@ from fastapi import (
     APIRouter,
     BackgroundTasks,
     Depends,
-    HTTPException,
     Query,
     Request,
     status,
@@ -32,6 +31,7 @@ from app.email import (
     send_subscription_paused_email,
     send_withdrawal_request_email,
 )
+from app.errors import ApiError
 from app.mailing.render import format_amount, format_date
 from app.models import Payment, Subscription, User, UserTier, WithdrawalRequest
 from app.ratelimit import limiter
@@ -76,9 +76,7 @@ _REFUND_STATUSES = ("refunded", "charged_back")
 def _get_sdk() -> "mercadopago.SDK":
     global _sdk
     if not settings.mp_access_token:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, detail="Pagos no configurados"
-        )
+        raise ApiError("payments_unavailable")
     if _sdk is None:
         _sdk = mercadopago.SDK(settings.mp_access_token)
     return _sdk
@@ -229,10 +227,7 @@ def create_subscription(
         )
     )
     if existing:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            detail="Ya tenes una suscripcion activa",
-        )
+        raise ApiError("subscription_exists")
 
     sdk = _get_sdk()
     price = _price_for(plan)
@@ -259,10 +254,7 @@ def create_subscription(
     result = sdk.preapproval().create(preapproval_data)
     if result.get("status") not in (200, 201):
         logger.error("MP preapproval create fallo: %s", result.get("response"))
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY,
-            detail="No se pudo crear la suscripcion",
-        )
+        raise ApiError("subscription_create_failed")
 
     response = result["response"]
     db.add(
@@ -315,16 +307,10 @@ def cancel_subscription(
         )
     )
     if sub is None:
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND,
-            detail="No tenes una suscripcion activa",
-        )
+        raise ApiError("subscription_not_found")
 
     if not cancel_preapproval(sub):
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY,
-            detail="No se pudo cancelar la suscripcion",
-        )
+        raise ApiError("subscription_cancel_failed")
 
     # NO se baja el tier aca a proposito: cancelar corta los cobros FUTUROS, pero
     # el periodo en curso ya esta cobrado y no se reembolsa, asi que el usuario
@@ -383,9 +369,7 @@ def create_checkout(
     result = sdk.preference().create(preference)
     if result.get("status") not in (200, 201):
         logger.error("MP preference create fallo: %s", result.get("response"))
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY, detail="No se pudo crear el pago"
-        )
+        raise ApiError("payment_create_failed")
     return {"init_point": result["response"]["init_point"]}
 
 
@@ -408,7 +392,7 @@ async def webhook(
         request.headers.get("x-request-id"),
         data_id,
     ):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Firma invalida")
+        raise ApiError("webhook_signature_invalid")
 
     if not data_id:
         return {"status": "ignored"}
@@ -458,7 +442,7 @@ def _handle_subscription_status(
 
     to_email = user.email
     label, period_every, period_each = plan_copy(sub.plan)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     if mp_status == "authorized":
         tier = activate_subscription_tier(db, user.id, sub.plan, sub.id, now)
@@ -754,7 +738,7 @@ def _process_subscription_charge(
         # Sin `sub` (cobro cuya preapproval no esta en la base) se activa igual, sin
         # link: cobrarle a alguien y no darle el tier es peor que un tier sin
         # trazabilidad.
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if sub is not None:
             tier = activate_subscription_tier(db, user_id, plan, sub.id, now)
         else:
@@ -845,7 +829,7 @@ def _handle_one_time_payment(
     amount = int(payment_data.get("transaction_amount") or 0)
 
     if mp_status == "approved":
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         tier = activate_paid_tier(db, user_id, plan, now)
         expires_str = format_date(tier.expires_at)
         db.add(
@@ -983,8 +967,8 @@ def resolve_withdrawal(
     cancelacion de la suscripcion siguen siendo manuales en el panel de MP."""
     row = db.get(WithdrawalRequest, request_id)
     if row is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Solicitud no encontrada")
-    row.resolved_at = datetime.now(timezone.utc) if payload.resolved else None
+        raise ApiError("withdrawal_not_found")
+    row.resolved_at = datetime.now(UTC) if payload.resolved else None
     db.commit()
     db.refresh(row)
     return row

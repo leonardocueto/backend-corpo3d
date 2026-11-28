@@ -1,0 +1,31 @@
+# Solo configuracion de herramientas: no es un paquete instalable y no cambia
+# nada del build de Docker ni de Render.
+
+[tool.ruff]
+# Mismo Python que el Dockerfile (python:3.12-alpine).
+target-version = "py312"
+line-length = 120
+# Las migraciones ya aplicadas no se reescriben por estilo.
+extend-exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "TID251"]
+# B008: Depends()/Query() como default de un parametro es el patron de FastAPI.
+ignore = ["B008"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# Contrato de errores (app/errors.py): todo error HTTP sale como
+# {"detail": <mensaje>, "code": <codigo>}. Un HTTPException suelto se saltearia el
+# catalogo y volveria a mandarle al usuario un texto sin `code`.
+"fastapi.HTTPException".msg = "Usar app.errors.ApiError (catalogo ERRORS)."
+"starlette.exceptions.HTTPException".msg = "Usar app.errors.ApiError (catalogo ERRORS)."
+
+[tool.ruff.lint.per-file-ignores]
+# Unico lugar que define ApiError y registra los handlers.
+"app/errors.py" = ["TID251"]
+
+[tool.ruff.lint.isort]
+# La carpeta alembic/ del repo hace que Ruff tome el paquete `alembic` como propio.
+known-third-party = ["alembic"]
+# `from x import A as B, c` en una sola linea, como ya estaba escrito.
+combine-as-imports = true

@@ -1,11 +1,10 @@
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi import (
     APIRouter,
     BackgroundTasks,
     Depends,
-    HTTPException,
     Request,
     Response,
     status,
@@ -13,10 +12,10 @@ from fastapi import (
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session as DbSession
 
+from app import storage
 from app.config import settings
 from app.database import get_db
 from app.deps import get_current_user, require_admin, require_captcha
-from app import storage
 from app.email import (
     send_account_reactivation_email,
     send_login_otp_email,
@@ -24,6 +23,7 @@ from app.email import (
     send_signup_verification_email,
     send_welcome_email,
 )
+from app.errors import ApiError
 from app.google_oauth import GoogleAuthError, verify_google_id_token
 from app.models import (
     PasswordResetToken,
@@ -34,14 +34,14 @@ from app.models import (
     User,
     UserDesign,
 )
-from app.otp import RedisUnavailableError, has_active_otp
-from app.otp import store_otp as redis_store_otp
-from app.otp import verify_otp as redis_verify_otp
+from app.otp import RedisUnavailableError, has_active_otp, store_otp as redis_store_otp, verify_otp as redis_verify_otp
 from app.ratelimit import limiter
+
 # `payments` no importa `auth`, asi que no hay ciclo.
 from app.routers.payments import cancel_preapproval
 from app.routers.tiers import sync_user_tier
 from app.schemas import (
+    AcceptLegalIn,
     ChangePasswordIn,
     ForgotPasswordIn,
     GoogleAuthIn,
@@ -52,7 +52,6 @@ from app.schemas import (
     RequestReactivationIn,
     ResendOtpIn,
     ResetPasswordIn,
-    AcceptLegalIn,
     SignupIn,
     UserOut,
     VerifyOtpIn,
@@ -95,13 +94,13 @@ def _start_session(db: DbSession, user: User, response: Response) -> None:
         Session(
             user_id=user.id,
             token_hash=hash_session_token(token),
-            expires_at=datetime.now(timezone.utc) + timedelta(days=settings.session_days),
+            expires_at=datetime.now(UTC) + timedelta(days=settings.session_days),
         )
     )
     db.commit()
     # Reconcilia el tier una vez por login: si su tier pago vencio, lo degrada a
     # free (el login solo degrada; "pagar" es accion del admin via PUT /tiers).
-    sync_user_tier(db, user, datetime.now(timezone.utc))
+    sync_user_tier(db, user, datetime.now(UTC))
     _set_session_cookie(response, token)
 
 
@@ -140,7 +139,7 @@ def _issue_reactivation_link(db: DbSession, user: User, background: BackgroundTa
     a la vez (se invalidan los previos sin usar), mismo patron que el reset y el
     alta.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     db.execute(
         update(ReactivationToken)
         .where(ReactivationToken.user_id == user.id, ReactivationToken.used_at.is_(None))
@@ -182,7 +181,7 @@ def login(
     # Verificar siempre el password (aunque el user no exista) para no filtrar
     # por timing si un email está registrado.
     if user is None or not verify_password(payload.password, user.password_hash):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Credenciales invalidas")
+        raise ApiError("invalid_credentials")
     if not user.is_active:
         # Se distinguen los dos motivos de inactividad, y el discriminador es
         # `deactivated_at` (ver `_is_self_deactivated`): con fecha la pidio el propio
@@ -190,8 +189,7 @@ def login(
         # nada que la persona pueda hacer sola.
         # Esto NO filtra que cuentas existen: para llegar aca hay que haber pasado la
         # verificacion de password de arriba.
-        detail = "account_deactivated" if user.deactivated_at else "Usuario inactivo"
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=detail)
+        raise ApiError("account_deactivated" if user.deactivated_at else "account_inactive")
 
     if not _otp_required(user):
         _start_session(db, user, response)
@@ -200,7 +198,7 @@ def login(
     try:
         _issue_login_otp(user, background)
     except RedisUnavailableError:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="Servicio temporalmente no disponible")
+        raise ApiError("service_unavailable") from None
     return LoginResponse(otp_required=True)
 
 
@@ -218,7 +216,7 @@ def verify_otp(
 ):
     """Paso 2 del login: consume el OTP (Redis) y, si es valido, inicia la sesion
     (cookie en Postgres). Respuesta 400 GENERICA (anti-enumeracion)."""
-    invalid = HTTPException(status.HTTP_400_BAD_REQUEST, detail="Codigo invalido o expirado")
+    invalid = ApiError("otp_invalid")
 
     user = db.scalar(select(User).where(User.email == payload.email))
     if user is None or not user.is_active:
@@ -227,7 +225,7 @@ def verify_otp(
     try:
         ok = redis_verify_otp(user.id, hash_token(payload.code))
     except RedisUnavailableError:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="Servicio temporalmente no disponible")
+        raise ApiError("service_unavailable") from None
     if not ok:
         raise invalid
 
@@ -266,7 +264,7 @@ def resend_otp(
             return
         _issue_login_otp(user, background)
     except RedisUnavailableError:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="Servicio temporalmente no disponible")
+        raise ApiError("service_unavailable") from None
 
 
 @router.post(
@@ -291,11 +289,11 @@ def google_login(
         info = verify_google_id_token(payload.credential)
     except GoogleAuthError:
         # Token invalido/expirado/aud incorrecta, o Google sin configurar.
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Credencial de Google invalida")
+        raise ApiError("google_invalid") from None
 
     # email_verified obligatorio: solo asi es seguro crear/linkear por email.
     if not info.get("email_verified"):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Email de Google no verificado")
+        raise ApiError("google_unverified")
 
     sub = info["sub"]
     email = info["email"]
@@ -324,7 +322,7 @@ def google_login(
             db.add(user)
 
     if not user.is_active:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Usuario inactivo")
+        raise ApiError("account_inactive")
 
     db.flush()  # asigna user.id si recien se creo (para la FK de Session)
 
@@ -334,13 +332,13 @@ def google_login(
         Session(
             user_id=user.id,
             token_hash=hash_session_token(token),
-            expires_at=datetime.now(timezone.utc) + timedelta(days=settings.session_days),
+            expires_at=datetime.now(UTC) + timedelta(days=settings.session_days),
         )
     )
     db.commit()
 
     # Reconcilia el tier (degrada si vencio); no-op para un usuario recien creado.
-    sync_user_tier(db, user, datetime.now(timezone.utc))
+    sync_user_tier(db, user, datetime.now(UTC))
 
     _set_session_cookie(response, token)
     return user
@@ -359,7 +357,7 @@ def logout(request: Request, response: Response, db: DbSession = Depends(get_db)
             select(Session).where(Session.token_hash == hash_session_token(token))
         )
         if session and session.revoked_at is None:
-            session.revoked_at = datetime.now(timezone.utc)
+            session.revoked_at = datetime.now(UTC)
             db.commit()
     # delete_cookie debe matchear path/samesite/secure/domain para que el navegador la borre
     response.delete_cookie(
@@ -381,7 +379,7 @@ def logout(request: Request, response: Response, db: DbSession = Depends(get_db)
 @limiter.limit("10/minute")
 def register(request: Request, payload: RegisterIn, db: DbSession = Depends(get_db)):
     if db.scalar(select(User).where(User.email == payload.email)):
-        raise HTTPException(status.HTTP_409_CONFLICT, detail="Email ya registrado")
+        raise ApiError("email_taken")
     user = User(
         email=payload.email,
         full_name=payload.full_name,
@@ -416,7 +414,7 @@ def signup(
     - Si hay un pendiente sin confirmar -> se invalida y se emite uno nuevo (un solo
       link vivo a la vez), asi se puede reintentar si el primer mail no llego."""
     if db.scalar(select(User).where(User.email == payload.email)):
-        raise HTTPException(status.HTTP_409_CONFLICT, detail="Email ya registrado")
+        raise ApiError("email_taken")
 
     # Invalida los pendientes previos sin usar de este email (un link vivo a la vez).
     db.execute(
@@ -425,7 +423,7 @@ def signup(
             PendingRegistration.email == payload.email,
             PendingRegistration.used_at.is_(None),
         )
-        .values(used_at=datetime.now(timezone.utc))
+        .values(used_at=datetime.now(UTC))
     )
     token = generate_token()
     db.add(
@@ -434,14 +432,14 @@ def signup(
             full_name=payload.full_name,
             password_hash=hash_password(payload.password),
             token_hash=hash_token(token),
-            expires_at=datetime.now(timezone.utc)
+            expires_at=datetime.now(UTC)
             + timedelta(minutes=settings.signup_token_minutes),
             # Aceptacion de los legales: los bools ya los exigio SignupIn (422 si
             # alguno no viene True). Las VERSIONES las pone el servidor, no el
             # cliente. Se sellan las dos: el alta nueva nunca pasa por /politicas.
-            terms_accepted_at=datetime.now(timezone.utc),
+            terms_accepted_at=datetime.now(UTC),
             terms_version=settings.terms_version,
-            privacy_accepted_at=datetime.now(timezone.utc),
+            privacy_accepted_at=datetime.now(UTC),
             privacy_version=settings.privacy_version,
         )
     )
@@ -467,7 +465,7 @@ def verify_signup(
     """Confirma el alta (2do paso del double opt-in): consume el token del email y
     crea el usuario real. Token single-use + corto. NO inicia sesion: el usuario
     tiene que ingresar despues (igual que /reset-password)."""
-    invalid = HTTPException(status.HTTP_400_BAD_REQUEST, detail="Token invalido o expirado")
+    invalid = ApiError("token_invalid")
 
     pending = db.scalar(
         select(PendingRegistration).where(
@@ -477,12 +475,12 @@ def verify_signup(
     if (
         pending is None
         or pending.used_at is not None
-        or pending.expires_at <= datetime.now(timezone.utc)
+        or pending.expires_at <= datetime.now(UTC)
     ):
         raise invalid
 
     # Consumimos el token pase lo que pase (single-use).
-    pending.used_at = datetime.now(timezone.utc)
+    pending.used_at = datetime.now(UTC)
 
     # Guard de carrera / doble click: si la cuenta ya existe, no duplicamos; devolvemos
     # el usuario existente (idempotente).
@@ -532,7 +530,7 @@ def accept_legal(
     los documentos que vienen en `true`: aceptar uno solo deja el otro pendiente (el
     usuario sigue bloqueado, que es lo correcto) en vez de sellar los dos de prepo.
     Idempotente: re-aceptar solo refresca la fecha."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if payload.accept_terms:
         user.terms_accepted_at = now
         user.terms_version = settings.terms_version
@@ -559,7 +557,7 @@ def change_password(
     verifica la clave actual. A diferencia de /reset-password, NO revoca sesiones:
     la sesion actual (y las demas) siguen vivas."""
     if not verify_password(payload.current_password, user.password_hash):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Contrasena actual incorrecta")
+        raise ApiError("wrong_current_password")
     user.password_hash = hash_password(payload.new_password)
     # La clave ya es del usuario, no la temporal que le puso un admin: se libera el
     # bloqueo del front. Este es el camino normal para salir de must_change_password.
@@ -619,10 +617,7 @@ def deactivate_account(
     # Consecuencia buscada: un admin nunca tiene `deactivated_at` con fecha, asi que
     # nunca entra al camino de auto-reactivacion.
     if user.is_admin:
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            detail="Una cuenta de administrador no puede darse de baja",
-        )
+        raise ApiError("admin_self_deactivate")
 
     sub = db.scalar(
         select(Subscription).where(
@@ -644,7 +639,7 @@ def deactivate_account(
     for row in designs:
         db.delete(row)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     user.is_active = False
     user.deactivated_at = now
     # La sesion actual moriria igual en el proximo request por el chequeo de
@@ -713,14 +708,14 @@ def forgot_password(
                 PasswordResetToken.user_id == user.id,
                 PasswordResetToken.used_at.is_(None),
             )
-            .values(used_at=datetime.now(timezone.utc))
+            .values(used_at=datetime.now(UTC))
         )
         token = generate_token()
         db.add(
             PasswordResetToken(
                 user_id=user.id,
                 token_hash=hash_token(token),
-                expires_at=datetime.now(timezone.utc)
+                expires_at=datetime.now(UTC)
                 + timedelta(minutes=settings.reset_token_minutes),
             )
         )
@@ -747,25 +742,25 @@ def reset_password(request: Request, payload: ResetPasswordIn, db: DbSession = D
     if (
         reset is None
         or reset.used_at is not None
-        or reset.expires_at <= datetime.now(timezone.utc)
+        or reset.expires_at <= datetime.now(UTC)
     ):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Token invalido o expirado")
+        raise ApiError("token_invalid")
 
     user = db.get(User, reset.user_id)
     if user is None or not user.is_active:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Token invalido o expirado")
+        raise ApiError("token_invalid")
 
     user.password_hash = hash_password(payload.password)
     # Igual que en change-password: la clave la eligio el usuario, asi que deja de
     # ser temporal. Sin esto, alguien que recibio una clave del panel y despues uso
     # "olvide mi contraseña" quedaria trabado en /cambiar-password para siempre.
     user.must_change_password = False
-    reset.used_at = datetime.now(timezone.utc)
+    reset.used_at = datetime.now(UTC)
     # Revocar todas las sesiones activas: un reset cierra la sesion en todos lados.
     db.execute(
         update(Session)
         .where(Session.user_id == user.id, Session.revoked_at.is_(None))
-        .values(revoked_at=datetime.now(timezone.utc))
+        .values(revoked_at=datetime.now(UTC))
     )
     db.commit()
 
@@ -826,7 +821,7 @@ def reactivate_account(
     se cancelo en MP y no se puede descancelar). Las dos cosas se avisan en el mail y
     en el front ANTES de que la persona haga clic.
     """
-    invalid = HTTPException(status.HTTP_400_BAD_REQUEST, detail="Token invalido o expirado")
+    invalid = ApiError("token_invalid")
 
     token = db.scalar(
         select(ReactivationToken).where(
@@ -836,7 +831,7 @@ def reactivate_account(
     if (
         token is None
         or token.used_at is not None
-        or token.expires_at <= datetime.now(timezone.utc)
+        or token.expires_at <= datetime.now(UTC)
     ):
         raise invalid
 
@@ -848,7 +843,7 @@ def reactivate_account(
     if not user.is_active and user.deactivated_at is None:
         raise invalid
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     token.used_at = now
     user.password_hash = hash_password(payload.password)
     # La clave la eligio el usuario, asi que deja de ser la temporal de un admin. Sin
