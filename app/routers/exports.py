@@ -12,11 +12,9 @@ from fastapi import (
     Depends,
     File,
     Form,
-    HTTPException,
     Request,
     Response,
     UploadFile,
-    status,
 )
 from PIL import Image, ImageDraw, ImageFont
 from sqlalchemy import select
@@ -25,6 +23,7 @@ from sqlalchemy.orm import Session as DbSession
 
 from app.database import get_db
 from app.deps import require_admin, require_legal_acceptance
+from app.errors import ApiError
 from app.models import ExportLog, ExportWindow, Payment, User
 from app.ratelimit import limiter
 from app.routers.tiers import user_is_unlimited
@@ -135,9 +134,7 @@ def _consume_attempt(db: DbSession, user_id, now: datetime) -> ExportWindow:
         win.remaining_attempts = FREE_LIMIT
 
     if win.remaining_attempts <= 0:
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, detail="Sin intentos de exportacion disponibles"
-        )
+        raise ApiError("no_attempts")
 
     win.remaining_attempts -= 1
     return win
@@ -179,14 +176,14 @@ def _validate_export_path(raw: str) -> str:
     absolutos y extensiones fuera de la whitelist (400)."""
     path = (raw or "").replace("\\", "/").strip()
     if not path or path.startswith("/") or ":" in path:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Path de archivo invalido")
+        raise ApiError("export_invalid_path")
     normalized = posixpath.normpath(path)
     parts = normalized.split("/")
     if normalized.startswith("/") or ".." in parts or normalized in {".", ""}:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Path de archivo invalido")
+        raise ApiError("export_invalid_path")
     ext = posixpath.splitext(normalized)[1].lower()
     if ext not in ALLOWED_EXPORT_EXTENSIONS:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Tipo de archivo no permitido")
+        raise ApiError("export_invalid_type")
     return normalized
 
 
@@ -215,7 +212,7 @@ def download_export(
     # Estructura premium: solo cuentas ilimitadas (detail distinguible del 403
     # de intentos para que el front abra el modal de upsell correcto).
     if structure_id in PREMIUM_STRUCTURE_IDS and not unlimited:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="premium_structure")
+        raise ApiError("premium_structure")
 
     # Agujeros (perforaciones de base y cuerpo): feature paga. A diferencia del
     # PDF, que se filtra por extension, aca el gate se apoya en un campo QUE
@@ -224,11 +221,11 @@ def download_export(
     # llevarselos igual; lo que este gate si garantiza es que el camino normal
     # este cerrado y que quede rastro en el ExportLog de quien exporto con ellos.
     if hole_count > 0 and not unlimited:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="premium_holes")
+        raise ApiError("premium_holes")
 
     # Sanitizar el payload ANTES de debitar (un 4xx aca no consume intento).
     if len(files) == 0 or len(files) > MAX_EXPORT_FILES:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Cantidad de archivos invalida")
+        raise ApiError("export_invalid_count")
 
     entries: list[tuple[str, bytes]] = []
     total = 0
@@ -236,14 +233,12 @@ def download_export(
     for f in files:
         path = _validate_export_path(f.filename or "")
         if path in seen:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Path de archivo duplicado")
+            raise ApiError("export_duplicate_path")
         seen.add(path)
         content = f.file.read()
         total += len(content)
         if total > MAX_EXPORT_BYTES:
-            raise HTTPException(
-                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Export demasiado grande"
-            )
+            raise ApiError("export_too_large")
         # La ficha tecnica PDF es feature paga: se filtra server-side (un free
         # con el flag `unlimited` forzado en el cliente tampoco la consigue).
         if path.lower().endswith(".pdf") and not unlimited:
@@ -253,7 +248,7 @@ def download_export(
         entries.append((path, content))
 
     if not entries:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Export sin archivos")
+        raise ApiError("export_empty")
 
     # Free: debitar bajo lock, sin commit todavia (atomico con el armado).
     if not unlimited:
@@ -316,14 +311,11 @@ def set_user_attempts(
     ilimitado (admin o tier pago vigente) no tiene sentido y abriria bugs."""
     target = db.get(User, user_id)
     if target is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado")
+        raise ApiError("user_not_found")
 
     now = datetime.now(UTC)
     if user_is_unlimited(db, target, now):
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            detail="No se pueden cargar intentos a un usuario ilimitado",
-        )
+        raise ApiError("attempts_unlimited_user")
 
     win = db.scalar(
         select(ExportWindow).where(ExportWindow.user_id == user_id).with_for_update()

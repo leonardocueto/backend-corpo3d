@@ -42,14 +42,15 @@ class SignupIn(BaseModel):
     @classmethod
     def _must_accept_terms(cls, v: bool) -> bool:
         if not v:
-            raise ValueError("Tenes que aceptar los Terminos y Condiciones")
+            # El texto llega TAL CUAL al usuario (app/errors.py lo usa como `detail`).
+            raise ValueError("Tenés que aceptar los Términos y Condiciones.")
         return v
 
     @field_validator("accepted_privacy")
     @classmethod
     def _must_accept_privacy(cls, v: bool) -> bool:
         if not v:
-            raise ValueError("Tenes que aceptar las Politicas de Privacidad")
+            raise ValueError("Tenés que aceptar la Política de Privacidad.")
         return v
 
 

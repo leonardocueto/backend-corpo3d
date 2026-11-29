@@ -3,13 +3,14 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import exists, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DbSession
 
 from app.database import get_db
 from app.deps import require_admin, require_legal_acceptance
+from app.errors import ApiError
 from app.models import Subscription, User, UserTier
 from app.ratelimit import limiter
 from app.schemas import MyTierOut, SetTierIn, UserTierOut
@@ -359,12 +360,9 @@ def set_user_tier(
     asigna tier (es ilimitado por rol) -> 400."""
     target = db.get(User, user_id)
     if target is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado")
+        raise ApiError("user_not_found")
     if target.is_admin:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            detail="No se puede asignar tier a un admin (es ilimitado)",
-        )
+        raise ApiError("tier_admin")
 
     now = datetime.now(UTC)
     if payload.tier == "free":
